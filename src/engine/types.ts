@@ -23,6 +23,16 @@ export interface Line {
   note?: string;
   /** 잡비 줄 — 같은 공종 안 다른 항목의 비목 금액 × % 를 단가로 (수량 1) */
   pct?: { of: 'l' | 'm' | 'e' | 't'; pct: number; to: 'l' | 'm' | 'e' };
+  /** 참고 줄 — 보여만 주고 공종 합계에 넣지 않는다 (예: 기술사용료의 대상 금액 줄) */
+  memo?: boolean;
+  /** 착공에서 낙찰률을 곱하지 않는다 (품질시험비·안전관리비 등 계상 금액 그대로) */
+  noRate?: boolean;
+  /** 착공 단가를 직접 정한다 (관급자재 계약 단가 등) — 있으면 낙찰률 대신 이 값 */
+  startUnit?: { lu: number; mu: number; eu: number };
+  /** 착공에서 단가 = 같은 공종 다른 줄(참고 줄 포함) 금액 × % (기술사용료 = 착공 대상 금액 × 8% 등) — 수량 1 */
+  startPct?: { of: 'l' | 'm' | 'e' | 't'; pct: number; to: 'l' | 'm' | 'e' };
+  /** 원가계산서 경비 묶음(cost 구역)의 공종: 이윤 계산 기준에서 뺀다 (기술사용료 등) */
+  noProfit?: boolean;
   children?: Line[];
 }
 
@@ -37,8 +47,11 @@ export interface Amount {
   e: number;
 }
 
-/** 내역서 맨 위 묶음 — 순공사비 아래 따로 붙는 관급자재대·폐기물처리비를 구분하려고 둔다. */
-export type Section = 'main' | 'supplied' | 'waste';
+/**
+ * 내역서 맨 위 묶음 — 순공사비 아래 따로 붙는 관급자재대·폐기물처리비를 구분하려고 둔다.
+ * cost: 원가계산서 경비에 따로 들어가는 공종 (품질시험비·안전관리비·시공상세도·기술사용료 …) — 맨 위 공종마다 경비 비목 하나
+ */
+export type Section = 'main' | 'supplied' | 'waste' | 'cost';
 
 export interface Sheet {
   sections: { section: Section; lines: Line[] }[];

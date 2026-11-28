@@ -222,7 +222,7 @@ export function UnitCost() {
                             : ln.kind === 'machine' ? <a className="lk" href="#/machine">{(ln.ref ?? '').replace('M', '기계')}</a> : KIND_LABEL[ln.kind]}</td>
                         <td className="n">{ln.kind === 'pct' ? `${f1(lc.price)}의` : won(lc.price)}</td>
                         <td className="n">{f1(sum)}</td><td className="n">{f1(lc.l)}</td><td className="n">{f1(lc.m)}</td><td className="n">{f1(lc.e)}</td>
-                        <td>{ln.note ?? ''}</td>
+                        <td>{[ln.note, ln.memo && '참고 (합계 제외)', ln.kind === 'pct' && ln.of && ln.of !== 'l' && `${{ m: '재료비', e: '경비', t: '합계' }[ln.of]}의 %`].filter(Boolean).join(' · ')}</td>
                         <td className="c ctl"><button type="button" className="xb" title="위로" onClick={() => upLine(def.no, ln.id)}>↑</button><button type="button" className="xb" title="줄 지우기" onClick={() => delLine(def.no, ln.id)}>×</button></td>
                       </tr>
                     );

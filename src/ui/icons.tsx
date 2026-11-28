@@ -26,6 +26,7 @@ export const ICONS: Record<string, ReactElement> = {
   del: <>{P('M3.5 6.5h17M3.5 17.5h17M9 12h6')}</>,
   phase: <>{P('M4 4h16v4H4zM4 16h7v4H4zM13 16h7v4h-7z')}{P('M12 8v4M7.5 12h9M7.5 12v4M16.5 12v4')}</>,
   print: <>{P('M7 8V3.5h10V8M7 17H4.5V8h15v9H17')}{P('M7 13.5h10v7H7z')}</>,
+  pdf: <>{P('M6 3.5h9l3.5 3.5v13.5H6z')}{P('M8.5 16.5v-4h1.6a1.2 1.2 0 0 1 0 2.4H8.5M13 12.5v4h1a2 2 0 0 0 0-4z')}</>,
   excel: <><rect x="3.5" y="3.5" width="17" height="17" />{P('m8.5 8.5 7 7M15.5 8.5l-7 7')}</>,
   doc: <>{P('M6 3.5h9l3.5 3.5v13.5H6z')}{P('M9 11h6.5M9 14.5h6.5M9 18h4')}</>,
   docOk: <>{P('M6 3.5h9l3.5 3.5v13.5H6z')}{P('m9 14 2 2 4-4')}</>,

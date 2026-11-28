@@ -71,7 +71,7 @@ export default function ImportWizard({ onClose, onDone, initial }: { onClose: ()
     const walk = (ls: NonNullable<typeof out.design>['sections'][0]['lines']): number => ls.reduce((a, l) => {
       const v = l.children ? walk(l.children) : Math.floor(l.qty * l.lu) + Math.floor(l.qty * l.mu) + Math.floor(l.qty * l.eu);
       if (l.children) amt.set(l.name.replace(/\s+/g, ''), (amt.get(l.name.replace(/\s+/g, '')) ?? 0) + v);
-      return a + v;
+      return l.memo ? a : a + v;
     }, 0);
     out.design.sections.forEach((x) => walk(x.lines));
     const seen = new Set<string>();
@@ -90,7 +90,9 @@ export default function ImportWizard({ onClose, onDone, initial }: { onClose: ()
       const st: Partial<State> = {
         design: out.design ?? base.design,
         rates: out.rates,
-        basis: { ...base.basis, wages: { ...base.basis.wages, ...out.wages }, mats: { ...base.basis.mats, ...out.mats }, units: out.units, calcs: out.calcs },
+        extraCost: out.extraCost,
+        costOpt: out.costOpt,
+        basis: { ...base.basis, wages: { ...base.basis.wages, ...out.wages }, mats: { ...base.basis.mats, ...out.mats }, units: out.units, calcs: out.calcs, lineDigits: out.lineDigits },
       };
       const id = createProject({ name: info.name.trim(), client: info.client.trim(), kind: info.kind }, bid, st as State);
       toast(`${info.name}을(를) 만들었습니다 — ${out.report.join(' · ')}`);
@@ -100,7 +102,8 @@ export default function ImportWizard({ onClose, onDone, initial }: { onClose: ()
       set((st) => {
         const units = [...st.basis.units.filter((u) => !out.units.some((x) => x.no === u.no)), ...out.units];
         const calcs = [...st.basis.calcs.filter((c) => !out.calcs.some((x) => x.no === c.no)), ...out.calcs];
-        return { ...st, design: out.design ?? st.design, rates: { ...st.rates, ...out.rates }, basis: { ...st.basis, wages: { ...st.basis.wages, ...out.wages }, mats: { ...st.basis.mats, ...out.mats }, units, calcs } };
+        const extraCost = [...(st.extraCost ?? []), ...out.extraCost.filter((x) => !(st.extraCost ?? []).some((y) => y.label === x.label))];
+        return { ...st, design: out.design ?? st.design, rates: { ...st.rates, ...out.rates }, extraCost, costOpt: out.costOpt ?? st.costOpt, basis: { ...st.basis, wages: { ...st.basis.wages, ...out.wages }, mats: { ...st.basis.mats, ...out.mats }, units, calcs, lineDigits: out.lineDigits ?? st.basis.lineDigits } };
       });
       toast(`${s.info.name}에 가져왔습니다 — ${out.report.join(' · ')}`);
       onDone?.();

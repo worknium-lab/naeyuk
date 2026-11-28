@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
-  applyRate, flatten, mapSheet, splitByRatio, costSheet, sectionAmount, SUB_DEFAULT_EXCLUDE, newId, resolveSheet, computeUnits, changeSheet,
+  applyRate, flatten, mapSheet, splitByRatio, costSheet, SUB_DEFAULT_EXCLUDE, newId, resolveSheet, computeUnits, changeSheet,
   type Basis, type UnitCalc, type ExtraItem, type ChangeOrder, type CostKey, type CostRates, type Line, type PhaseAlloc, type Progress, type RoundMode, type Sheet,
 } from './engine';
 import { designSheet, PROJECT, REFS } from './data/project';
@@ -8,6 +8,7 @@ import { basisData } from './data/basisData';
 import { remoteStore, type Remote } from './platform';
 import { DEFAULT_FMT, type ChangeFmt } from './changeForms';
 import { useRef } from 'react';
+import { costInputOf, type CostOpt } from './projectDocs';
 
 export interface Subcontract {
   id: string;
@@ -50,6 +51,8 @@ export interface State {
   extraCost?: ExtraItem[];
   /** 문서별 단수정리값 (부가세 포함) — 이윤에 TRUNC(값 ÷ 1.1) */
   roundAdj?: Record<string, number>;
+  /** 원가계산서 선택 — 산업안전보건관리비 기초액 · 관급자재 포함 */
+  costOpt?: CostOpt;
   design: Sheet;
   bidRate: number;
   phaseOn: boolean;
@@ -66,8 +69,7 @@ export interface State {
   changeFmt: ChangeFmt;
 }
 
-/** 낙찰 후에도 설계 금액으로 고정하는 비목 (국민건강·국민연금·노인장기요양·퇴직공제부금·산업안전보건관리비) */
-export const FIXED_DEFAULT: CostKey[] = ['health', 'pension', 'care', 'retire', 'safety'];
+export { FIXED_DEFAULT, costInputOf, type CostOpt } from './projectDocs';
 export const EXAMPLE_ID = 'p-yongam';
 const IDX = 'naeyuk.projects';
 const CUR = 'naeyuk.cur';
@@ -107,7 +109,7 @@ export function blankState(info: ProjectInfo, bidRate: number): State {
 function initial(): State {
   const design = designSheet();
   const basis = basisData();
-  const start = applyRate(resolveSheet(design, basis), PROJECT.bidRate, { skipSupplied: true });
+  const start = applyRate(resolveSheet(design, basis), PROJECT.bidRate, { skipSupplied: true, start: true });
   const alloc = splitByRatio(start, [0.48, 0.52]);
   alloc['L17'] = [0, 0]; // 조인트부 실란트보수 — 아직 미배정
   const progress: Progress = {};
@@ -162,8 +164,9 @@ export function migrate(st: State): State {
       fuel: b.fuel ?? fresh.fuel,
       quotes: b.quotes ?? fresh.quotes,
       mats: { ...fresh.mats, ...b.mats },
+      // 예시 공사(용암교)의 단산 산출근거는 예시 공사에만 — 다른 공사의 같은 번호 단산(엑셀 가져오기 등)에 덮어쓰지 않는다
       calcs: b.calcs.map((c) => {
-        const f = fresh.calcs.find((x) => x.no === c.no);
+        const f = !st.info || st.info.id === EXAMPLE_ID ? fresh.calcs.find((x) => x.no === c.no) : undefined;
         return f ? { ...c, laborLines: c.laborLines ?? f.laborLines, pctOfLabor: c.pctOfLabor ?? f.pctOfLabor, machineLines: c.machineLines ?? f.machineLines, lines: c.lines ?? f.lines } : c;
       }),
     },
@@ -281,7 +284,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [msg]);
   const units = useMemo(() => computeUnits(s.basis), [s.basis]);
   const design = useMemo(() => resolveSheet(s.design, s.basis, units), [s.design, s.basis, units]);
-  const start = useMemo(() => applyRate(design, s.bidRate, { skipSupplied: true }), [design, s.bidRate]);
+  const start = useMemo(() => applyRate(design, s.bidRate, { skipSupplied: true, start: true }), [design, s.bidRate]);
   const contract = useMemo(() => (s.changeConfirmed ? changeSheet(start, s.change, s.bidRate) : start), [start, s.changeConfirmed, s.change, s.bidRate]);
   const set = useCallback((fn: (s: State) => State) => setS(fn), []);
   const editLine = useCallback((id: string, patch: Partial<Line>) => {
@@ -290,7 +293,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // 공사 목록의 요약 (도급액 · 단계) 을 맞춰 둔다
   useEffect(() => {
     const t = setTimeout(() => {
-      const total = costSheet({ direct: sectionAmount(design, 'main'), waste: sectionAmount(design, 'waste').t, supplied: sectionAmount(design, 'supplied').t, rates: s.rates, exclude: new Set(s.exclude ?? []) }).total;
+      const total = costSheet(costInputOf(s, design, 'design')).total;
       const meta: ProjectMeta = { id: s.info.id, name: s.info.name, client: s.info.client, kind: s.info.kind, amount: total, phase: s.changeConfirmed ? `${s.change.name} 확정` : s.progressOn ? `기성 ${s.rounds[s.rounds.length - 1].name}` : '당초', updated: today() };
       setProjects((list) => {
         const old = list.find((x) => x.id === meta.id);

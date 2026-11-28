@@ -4,7 +4,8 @@ import { Link, useNavigate } from 'react-router-dom';
 import { Shell, FB, Group } from '../ui/Shell';
 import { canPrint } from '../ui/Ask';
 import { exportXlsx } from '../xlsx';
-import { sheetRows, costRows, compareRows, docBook } from '../exports';
+import { docBook, projectBook } from '../exports';
+import { printBook } from '../printBook';
 import { useAsk } from '../ui/Ask';
 import { useStore } from '../store';
 import { useDocs } from '../docs';
@@ -25,6 +26,11 @@ export default function Project() {
     toast('공사 정보를 고쳤습니다');
   };
   const docs = useDocs();
+  // 설계·착공(근거까지 수식 연결) + 그 밖의 문서(차수·기성·설계변경)는 원가계산서 + 내역서
+  const allBook = () => [
+    ...projectBook(s),
+    ...docs.list.filter((d) => d.key !== 'design' && d.key !== 'start').flatMap((d) => docBook(d.name, d.sheet, d.cost, { sheet: d.name.slice(0, 24), cost: d.name.slice(0, 20) + ' 원가' }).reverse()),
+  ];
   const nav = useNavigate();
   const [sel, setSel] = useState<DocKey>('start');
 
@@ -93,9 +99,8 @@ export default function Project() {
         </Group>
         <Group label="출력">
           <FB icon="print" label="인쇄" onClick={() => (canPrint() ? window.print() : toast('이 화면에서는 인쇄 창이 막혀 있습니다 — 내 PC에서 npm run dev로 띄우면 인쇄됩니다'))} />
-          <FB icon="excel" label="엑셀" title="모든 문서를 시트별로" onClick={() => exportXlsx(`${s.info.name} — 내역서 일체.xlsx`, [
-            ...docs.list.flatMap((d) => docBook(d.name, d.sheet, d.cost, { sheet: d.name.slice(0, 24), cost: d.name.slice(0, 20) + ' 원가' }).reverse()),
-          ]).then((ok) => toast(ok ? '엑셀 파일을 내려받았습니다' : '내려받기가 막혀 있습니다 — 내 PC에서 npm run dev로 띄우면 됩니다'))} />
+          <FB icon="excel" label="엑셀" title="모든 문서를 시트별로 (설계·착공·근거는 수식으로 연결)" onClick={() => exportXlsx(`${s.info.name} — 내역서 일체.xlsx`, allBook()).then((ok) => toast(ok ? '엑셀 파일을 내려받았습니다' : '내려받기가 막혀 있습니다 — 내 PC에서 npm run dev로 띄우면 됩니다'))} />
+          <FB icon="pdf" label="PDF" title="모든 문서를 표준 양식으로 인쇄 — 인쇄 창에서 PDF로 저장" onClick={() => (printBook(`${s.info.name} — 내역서 일체`, allBook()) ? toast('인쇄 창에서 "PDF로 저장"을 고르세요') : toast('이 화면에서는 인쇄 창이 막혀 있습니다'))} />
         </Group>
       </>}
       info={<>
