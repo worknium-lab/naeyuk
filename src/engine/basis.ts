@@ -20,10 +20,14 @@ export interface ULine {
   unit: string;
   /** labor: 노임 이름 · mat: 자재 key · unit: 제N호표 · calc: 단산N · machine: M번호 */
   ref?: string;
-  /** pct/fixed가 들어갈 비목 */
+  /** pct/fixed가 들어갈 비목 (mat 은 기본 재료비) */
   col?: 'l' | 'm' | 'e';
   /** fixed 금액 */
   amt?: number;
+  /** pct 의 기준 — 앞 줄들의 노무비(기본) · 재료비 · 경비 · 합계 */
+  of?: 'l' | 'm' | 'e' | 't';
+  /** 참고 줄 — 금액을 보여 주고 % 줄의 기준에는 넣지만 호표 합계에는 넣지 않는다 */
+  memo?: boolean;
   note?: string;
 }
 export interface UnitDef { no: string; name: string; spec: string; unit: string; note?: string; lines: ULine[]; from?: string }
@@ -183,6 +187,8 @@ export interface Basis {
   quotes?: QuoteDef[];
   /** 연료 단가 (기계경비 적용기준) */
   fuel?: Record<string, number>;
+  /** 호표 줄 금액의 소수 자릿수 (기본 1 — 0 이면 줄마다 원 미만 버림, TRUNC(수량×단가,0)) */
+  lineDigits?: number;
 }
 
 const r1 = (x: number) => Math.floor(x * 10 + 1e-6) / 10;
@@ -214,6 +220,8 @@ export function computeUnits(b: Basis): Map<string, UnitCalc> {
   const wages = new Map(Object.values(b.wages).map((w) => [normName(w.name), w]));
   const out = new Map<string, UnitCalc>();
   const busy = new Set<string>();
+  const p10 = 10 ** (b.lineDigits ?? 1);
+  const rd = (x: number) => Math.floor(x * p10 + 1e-6) / p10;
 
   const unit = (no: string): UnitCalc | undefined => {
     if (out.has(no)) return out.get(no);
@@ -223,6 +231,7 @@ export function computeUnits(b: Basis): Map<string, UnitCalc> {
     busy.add(no);
     const lines: LineCalc[] = [];
     let sl = 0, sm = 0, se = 0;
+    let tl = 0, tm = 0, te = 0;
     for (const ln of def.lines) {
       let l = 0, m = 0, e = 0, price = 0;
       if (ln.kind === 'labor') {
@@ -231,7 +240,8 @@ export function computeUnits(b: Basis): Map<string, UnitCalc> {
         l = ln.qty * price;
       } else if (ln.kind === 'mat') {
         price = b.mats[ln.ref ?? '']?.price ?? 0;
-        m = ln.qty * price;
+        // 자재단가를 노무비·경비 칸에 쓰는 줄도 있다 (안전관리계획서 검토 수수료 등)
+        if (ln.col === 'e') e = ln.qty * price; else if (ln.col === 'l') l = ln.qty * price; else m = ln.qty * price;
       } else if (ln.kind === 'unit') {
         const u = unit(ln.ref ?? '');
         const p = u?.total ?? { l: 0, m: 0, e: 0 };
@@ -248,22 +258,22 @@ export function computeUnits(b: Basis): Map<string, UnitCalc> {
         price = p.l + p.m + p.e;
         l = ln.qty * p.l; m = ln.qty * p.m; e = ln.qty * p.e;
       } else if (ln.kind === 'pct') {
-        price = sl; // 노무비의 %
-        const v = (sl * ln.qty) / 100;
+        price = ln.of === 'm' ? sm : ln.of === 'e' ? se : ln.of === 't' ? sl + sm + se : sl; // 노무비(기본)·재료비·경비의 %
+        const v = (price * ln.qty) / 100;
         if (ln.col === 'm') m = v; else if (ln.col === 'l') l = v; else e = v;
       } else {
         const v = ln.amt ?? 0;
         price = v;
         if (ln.col === 'm') m = v; else if (ln.col === 'l') l = v; else e = v;
       }
-      // 금액은 소수 첫째 자리까지 (호표 양식 관례)
-      const r1 = (x: number) => Math.floor(x * 10 + 1e-6) / 10;
-      l = r1(l); m = r1(m); e = r1(e);
+      // 금액은 소수 첫째 자리까지 (호표 양식 관례) — lineDigits 0 이면 원 미만 버림
+      l = rd(l); m = rd(m); e = rd(e);
       sl += l; sm += m; se += e;
+      if (!ln.memo) { tl += l; tm += m; te += e; }
       lines.push({ line: ln, price, l, m, e });
     }
     busy.delete(no);
-    const res: UnitCalc = { def, total: { l: floor(sl), m: floor(sm), e: floor(se) }, lines };
+    const res: UnitCalc = { def, total: { l: floor(tl), m: floor(tm), e: floor(te) }, lines };
     out.set(no, res);
     return res;
   };
@@ -271,12 +281,16 @@ export function computeUnits(b: Basis): Map<string, UnitCalc> {
   return out;
 }
 
+/** 내역 줄 근거가 자재단가일 때 — "자재:" + 자재 key */
+export const MAT_REF = '자재:';
+
 export function basisPrice(b: Basis, units: Map<string, UnitCalc>, ref?: string): Price | undefined {
   if (!ref) return undefined;
   const u = units.get(ref);
   if (u) return u.total;
   const c = b.calcs.find((x) => x.no === ref);
   if (c) return calcPrice(b, c);
+  if (ref.startsWith(MAT_REF)) { const m = b.mats[ref.slice(MAT_REF.length)]; return m ? { l: 0, m: m.price, e: 0 } : undefined; }
   const q = b.quotes?.find((x) => x.no === ref);
   if (q) { const p = quotePrice(q); return { l: q.col === 'l' ? p : 0, m: q.col === 'm' ? p : 0, e: q.col === 'e' ? p : 0 }; }
   return undefined;
@@ -300,7 +314,7 @@ export function applyPct(sheet: Sheet): Sheet {
     if (!g.children?.some((c) => c.pct)) return g;
     const sum = { l: 0, m: 0, e: 0, t: 0 };
     for (const c of g.children) {
-      if (c.pct || c.children) continue;
+      if (c.pct || c.children || c.memo) continue;
       const l = floor(c.qty * c.lu), m = floor(c.qty * c.mu), e = floor(c.qty * c.eu);
       sum.l += l; sum.m += m; sum.e += e; sum.t += l + m + e;
     }

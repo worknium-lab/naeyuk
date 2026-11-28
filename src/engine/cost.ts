@@ -1,5 +1,6 @@
 import type { Amount } from './types';
 import { floor } from './num';
+import type { CostLine } from './estimate';
 
 /**
  * 원가계산서 (EST 표준 양식 1~18, A~L).
@@ -12,7 +13,9 @@ export type CostKey =
   | 'machGuar' | 'safety' | 'env' | 'perfGuar' | 'subGuar' | 'etc' | 'C'
   | 'D' | 'gen' | 'profit' | 'adj' | 'waste' | 'H' | 'vat' | 'J' | 'supplied' | 'L'
   /** 사용자가 추가한 비목 */
-  | `x:${string}`;
+  | `x:${string}`
+  /** 내역서 cost 구역의 공종 (품질시험비 · 기술사용료 …) */
+  | `s:${string}`;
 
 /** 기준금액 */
 export type ExtraBase = 'A' | 'dl' | 'B' | 'exp' | 'A+dl' | 'A+dl+exp' | 'A+B' | 'A+B+C' | 'D' | 'D+gen';
@@ -49,6 +52,10 @@ export interface CostRow {
   fixed?: boolean;
   /** 추가 비목 */
   extra?: boolean;
+  /** 내역서 cost 구역 공종에서 온 비목 */
+  sheet?: boolean;
+  /** 산업안전보건관리비 계산 값 (엑셀 수식용) — 요율 · 기초액 · 관급자재 포함 여부 */
+  safety?: { rate: number; base: number; supplied: boolean };
   /** 단수정리값 (부가세 포함) — 이윤에 TRUNC(값 ÷ 1.1) */
   roundAdj?: number;
   total?: boolean;
@@ -72,7 +79,17 @@ export interface CostInput {
   fixed?: Partial<Record<CostKey, number>>;
   /** 단수정리값 (부가세 포함 금액) — 이윤에 TRUNC(단수정리값 ÷ 1.1) 을 더한다 */
   roundAdj?: number;
+  /** 내역서 cost 구역 공종 — 경비 비목으로 들어간다 (noProfit 이면 이윤 기준에서 뺌) */
+  costLines?: CostLine[];
+  /** 산업안전보건관리비 — 기초액(C)과 관급자재 포함 */
+  safety?: SafetyOpt;
 }
+
+/**
+ * 산업안전보건관리비 = 대상액 × 요율 + 기초액.
+ * supplied 를 주면 대상액에 관급자재(재료비) ÷ 1.1 을 더하되, 관급자재를 뺀 금액의 1.2배를 넘지 않게 한다.
+ */
+export interface SafetyOpt { base?: number; supplied?: number }
 
 const pctText = (r: number) => `${+(r * 100).toFixed(4)}%`;
 const k = (r: number) => `${+r.toFixed(6)}`;
@@ -104,7 +121,11 @@ export function costSheet(input: CostInput): CostResult {
   const care = health === null ? null : v('care', health * R.care);
   const retire = v('retire', dl * R.retire);
   const machGuar = v('machGuar', (A + dl + exp) * R.machGuar);
-  const safety = v('safety', (A + dl) * R.safety);
+  const sBase = input.safety?.base ?? 0;
+  const sSup = input.safety?.supplied;
+  const safety = sSup === undefined
+    ? v('safety', (A + dl) * R.safety + sBase)
+    : v('safety', Math.min(floor((A + dl + sSup / 1.1) * R.safety + sBase), floor(((A + dl) * R.safety + sBase) * 1.2)));
   const env = v('env', (A + dl + exp) * R.env);
   const subGuar = R.subGuar ? v('subGuar', (A + dl + exp) * R.subGuar) : null;
   const etc = v('etc', (A + B) * R.etc);
@@ -112,10 +133,12 @@ export function costSheet(input: CostInput): CostResult {
   const baseOf = (b: ExtraBase | undefined, D = 0, gen = 0) => ({ A, dl, B, exp, 'A+dl': A + dl, 'A+dl+exp': A + dl + exp, 'A+B': A + B, 'A+B+C': D, D, 'D+gen': D + gen }[b ?? 'A+B']);
   const xAmt = (x: ExtraItem, D = 0, gen = 0) => v(`x:${x.id}`, x.rate !== undefined && x.amount === undefined ? baseOf(x.base, D, gen) * x.rate : x.amount ?? 0);
   const xExp = xs.filter((x) => x.where === 'exp').map((x) => ({ x, a: xAmt(x) }));
-  const C = exp + [ind, emp, health, pension, care, retire, machGuar, safety, env, subGuar, etc, ...xExp.map((y) => y.a)].reduce<number>((s, x) => s + (x ?? 0), 0);
+  const sl = (input.costLines ?? []).map((c) => ({ c, a: v(`s:${c.id}`, c.amount) }));
+  const C = exp + [ind, emp, health, pension, care, retire, machGuar, safety, env, subGuar, etc, ...xExp.map((y) => y.a), ...sl.map((y) => y.a)].reduce<number>((s, x) => s + (x ?? 0), 0);
   const D = A + B + C;
   const gen = v('gen', D * R.gen) ?? 0;
-  const profitCalc = v('profit', (B + C + gen) * R.profit) ?? 0;
+  const noProfit = sl.filter((y) => y.c.noProfit).reduce((s, y) => s + (y.a ?? 0), 0);
+  const profitCalc = v('profit', (B + C + gen - noProfit) * R.profit) ?? 0;
   const waste = input.waste ?? 0;
   const xAfter = xs.filter((x) => x.where === 'afterD').map((x) => ({ x, a: xAmt(x, D, gen) }));
   let H = D + gen + profitCalc + waste + xAfter.reduce((s, y) => s + (y.a ?? 0), 0);
@@ -131,6 +154,7 @@ export function costSheet(input: CostInput): CostResult {
   const supplied = input.supplied ?? 0;
   const L = J + supplied;
 
+  const npNos = sl.map((y, i) => (y.c.noProfit && y.a !== null ? ` − ${19 + xExp.length + i}` : '')).join('');
   const BASE_T: Record<ExtraBase, string> = { A: 'A', dl: '4', B: 'B', exp: '6', 'A+dl': '(A + 4)', 'A+dl+exp': '(A + 4 + 6)', 'A+B': '(A + B)', 'A+B+C': 'D', D: 'D', 'D+gen': '(D + E)' };
   const xRow = (x: ExtraItem, a: number | null, no: string, group: CostRow['group']): CostRow => ({
     key: `x:${x.id}`, no, group, label: x.label, amount: a, extra: true, optional: true,
@@ -152,19 +176,21 @@ export function costSheet(input: CostInput): CostResult {
     { key: 'care', no: '11', group: '경비', label: '노인장기요양보험료', amount: care, rate: pctText(R.care), basis: `9 × ${k(R.care)}`, optional: true },
     { key: 'retire', no: '12', group: '경비', label: '퇴직공제부금비', amount: retire, rate: pctText(R.retire), basis: `4 × ${k(R.retire)}`, optional: true },
     { key: 'machGuar', no: '13', group: '경비', label: '건설기계대여금지급보증서발급액', amount: machGuar, rate: pctText(R.machGuar), basis: `(A + 4 + 6) × ${k(R.machGuar)}`, optional: true },
-    { key: 'safety', no: '14', group: '경비', label: '산업안전보건관리비', amount: safety, rate: pctText(R.safety), basis: `(A + 4) × ${k(R.safety)}`, optional: true },
+    { key: 'safety', no: '14', group: '경비', label: '산업안전보건관리비', amount: safety, rate: pctText(R.safety), optional: true, safety: { rate: R.safety, base: sBase, supplied: sSup !== undefined },
+      basis: `${sSup === undefined ? '(A + 4)' : '((A + 4) + 관급재료비 ÷ 1.1)'} × ${k(R.safety)}${sBase ? ` + ${sBase.toLocaleString()}` : ''}${sSup === undefined ? '' : ' (관급 제외의 1.2배 한도)'}` },
     { key: 'env', no: '15', group: '경비', label: '환경보전비', amount: env, rate: pctText(R.env), basis: `(A + 4 + 6) × ${k(R.env)}`, optional: true },
     { key: 'perfGuar', no: '16', group: '경비', label: '공사이행보증수수료', amount: null },
     { key: 'subGuar', no: '17', group: '경비', label: '하도급대금지급보증수수료', amount: subGuar, rate: R.subGuar ? pctText(R.subGuar) : '0.081%', basis: '(A + 4 + 6) × 0.00081', optional: true },
     { key: 'etc', no: '18', group: '경비', label: '기타경비', amount: etc, rate: pctText(R.etc), basis: `(A + B) × ${k(R.etc)}`, optional: true },
     ...xExp.map((y, i): CostRow => xRow(y.x, y.a, String(19 + i), '경비')),
-    { key: 'C', no: 'C', group: '경비', label: '소계', amount: C, basis: `(6 ~ ${18 + xExp.length})`, total: true },
+    ...sl.map((y, i): CostRow => ({ key: `s:${y.c.id}`, no: String(19 + xExp.length + i), group: '경비', label: y.c.label, amount: y.a, optional: true, sheet: true, basis: y.c.noProfit ? '내역서 (이윤 제외)' : '내역서' })),
+    { key: 'C', no: 'C', group: '경비', label: '소계', amount: C, basis: `(6 ~ ${18 + xExp.length + sl.length})`, total: true },
     { key: 'D', no: 'D', group: '', label: '순공사원가', amount: D, basis: '(A + B + C)', total: true },
     { key: 'gen', no: 'E', group: '', label: '일반관리비', amount: gen, rate: pctText(R.gen), basis: `D × ${k(R.gen)}` },
-    { key: 'profit', no: 'F', group: '', label: '이윤', amount: profitCalc + adj, rate: pctText(R.profit), basis: `(B + C + E) × ${k(R.profit)}${adj ? (adj > 0 ? ' + ' : ' − ') + Math.abs(adj).toLocaleString() : ''}` },
+    { key: 'profit', no: 'F', group: '', label: '이윤', amount: profitCalc + adj, rate: pctText(R.profit), basis: `(B + C + E${npNos}) × ${k(R.profit)}${adj ? (adj > 0 ? ' + ' : ' − ') + Math.abs(adj).toLocaleString() : ''}` },
     { key: 'waste', no: 'G', group: '', label: '폐기물처리비', amount: waste || null },
-    ...xAfter.map((y, i): CostRow => xRow(y.x, y.a, String(19 + xExp.length + i), '')),
-    { key: 'H', no: 'H', group: '', label: '총원가', amount: H, basis: `(D + E + F + G${xAfter.map((_, i) => ` + ${19 + xExp.length + i}`).join('')})`, total: true },
+    ...xAfter.map((y, i): CostRow => xRow(y.x, y.a, String(19 + xExp.length + sl.length + i), '')),
+    { key: 'H', no: 'H', group: '', label: '총원가', amount: H, basis: `(D + E + F + G${xAfter.map((_, i) => ` + ${19 + xExp.length + sl.length + i}`).join('')})`, total: true },
     { key: 'vat', no: 'I', group: '', label: '부가가치세', amount: vat, rate: pctText(R.vat), basis: `H × ${k(R.vat)}` },
     { key: 'J', no: 'J', group: '', label: '도급액', amount: J, basis: '(H + I)', total: true },
     { key: 'supplied', no: 'K', group: '', label: '관급자재대', amount: supplied || null },
@@ -176,7 +202,7 @@ export function costSheet(input: CostInput): CostResult {
     if (p) {
       p.roundAdj = input.roundAdj;
       const auto = adj - manual;
-      p.basis = `(B + C + E) × ${k(R.profit)}${auto ? (auto > 0 ? ' + ' : ' − ') + Math.abs(auto).toLocaleString() : ''} + TRUNC(${input.roundAdj.toLocaleString()} ÷ ${1 + R.vat})`;
+      p.basis = `(B + C + E${npNos}) × ${k(R.profit)}${auto ? (auto > 0 ? ' + ' : ' − ') + Math.abs(auto).toLocaleString() : ''} + TRUNC(${input.roundAdj.toLocaleString()} ÷ ${1 + R.vat})`;
     }
   }
   const map = new Map<CostKey, number>(rows.map((r) => [r.key, r.amount ?? 0]));

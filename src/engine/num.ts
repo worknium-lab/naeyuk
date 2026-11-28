@@ -21,7 +21,8 @@ export function qtyFmt(v: number): string {
   return v.toLocaleString('ko-KR', { maximumFractionDigits: 4 });
 }
 
-export const floor = (v: number) => Math.floor(v + 1e-9);
+/** 원 미만 버림 — 엑셀 TRUNC 와 같게 0 쪽으로 버린다 (음수 △ 단가 × 낙찰률도 TRUNC). 1e-9 는 부동소수 오차 보정 */
+export const floor = (v: number) => (v < 0 ? -Math.floor(-v + 1e-9) : Math.floor(v + 1e-9));
 
 export function pct(a: number, b: number, digits = 3): string {
   if (!b) return '';

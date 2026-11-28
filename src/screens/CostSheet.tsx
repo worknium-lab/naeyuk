@@ -3,7 +3,8 @@ import { useSearchParams } from 'react-router-dom';
 import { Shell, FB, Group } from '../ui/Shell';
 import { canPrint } from '../ui/Ask';
 import { exportXlsx } from '../xlsx';
-import { sheetRows, costRows, compareRows, docBook } from '../exports';
+import { docBook, projectBook } from '../exports';
+import { printBook } from '../printBook';
 import { useStore, FIXED_DEFAULT } from '../store';
 import { useAsk } from '../ui/Ask';
 import { useDocs } from '../docs';
@@ -64,6 +65,8 @@ export default function CostSheet() {
     setRound(best);
     if (bestErr) toast(`정확히 ${won(target)}원은 안 되고 ${won(J(best))}원이 가장 가깝습니다 (단수정리값 ${won(best, { zero: '0', tri: false })})`);
   };
+  // 설계·착공은 근거(일위대가·단가산출·자재·노임)까지 수식으로 이은 공사 엑셀, 그 밖의 문서는 원가계산서 + 내역서
+  const bookOf = () => (d.key === 'design' || d.key === 'start' ? projectBook(s) : docBook(d.name, d.sheet, d.cost));
   const toggleRow = () => {
     const r = d.cost.rows.find((x) => x.key === sel);
     if (!r) { toast('끄거나 켤 비목을 표에서 먼저 고르세요'); return; }
@@ -104,7 +107,8 @@ export default function CostSheet() {
         </Group>
         <Group label="출력">
           <FB icon="print" label="인쇄" onClick={() => (canPrint() ? window.print() : toast('이 화면에서는 인쇄 창이 막혀 있습니다 — 내 PC에서 npm run dev로 띄우면 인쇄됩니다'))} />
-          <FB icon="excel" label="엑셀" onClick={() => exportXlsx(`${d.name} 원가계산서.xlsx`, docBook(d.name, d.sheet, d.cost)).then((ok) => toast(ok ? '엑셀 파일을 내려받았습니다' : '내려받기가 막혀 있습니다 — 내 PC에서 npm run dev로 띄우면 됩니다'))} />
+          <FB icon="excel" label="엑셀" onClick={() => exportXlsx(`${d.name} 원가계산서.xlsx`, bookOf()).then((ok) => toast(ok ? '엑셀 파일을 내려받았습니다' : '내려받기가 막혀 있습니다 — 내 PC에서 npm run dev로 띄우면 됩니다'))} />
+          <FB icon="pdf" label="PDF" title="표준 양식으로 인쇄 — 인쇄 창에서 PDF로 저장" onClick={() => (printBook(`${d.name} 원가계산서`, bookOf()) ? toast('인쇄 창에서 "PDF로 저장"을 고르세요') : toast('이 화면에서는 인쇄 창이 막혀 있습니다'))} />
         </Group>
       </>}
       info={<>

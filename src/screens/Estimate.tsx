@@ -3,11 +3,12 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { Shell, FB, Group, usePopup, Win } from '../ui/Shell';
 import { useDocs } from '../docs';
 import { exportXlsx } from '../xlsx';
-import { sheetRows, costRows, compareRows, docBook } from '../exports';
+import { projectBook } from '../exports';
+import { printBook } from '../printBook';
 import { useStore } from '../store';
 import { useAsk } from '../ui/Ask';
 import {
-  flatten, won, qtyFmt, sectionAmount, unitTotal, calcPrice, quotePrice, insertAfter, removeLine, cloneLine, mapSheet, newId,
+  flatten, won, qtyFmt, MAT_REF, sectionAmount, unitTotal, calcPrice, quotePrice, insertAfter, removeLine, cloneLine, mapSheet, newId,
   type Line, type Sheet, type FlatRow,
 } from '../engine';
 
@@ -35,6 +36,9 @@ function buildRows(sheet: Sheet, collapsed: Set<string>, lv: number): Row[] {
   }
   return out;
 }
+
+/** 줄 표시 — 참고 줄 · 착공 단가 고정 · 낙찰률 미적용 · 착공 % 줄 · 이윤 제외 */
+const tags = (l: Line) => [l.memo && '참고(합계 제외)', l.startPct && `착공 ×${l.startPct.pct}%`, l.startUnit && '착공 단가 고정', l.noRate && '낙찰률 미적용', l.noProfit && '이윤 제외'].filter(Boolean).join(' · ');
 
 export default function Estimate() {
   const { s, set, start, design, editLine, toast } = useStore();
@@ -235,7 +239,8 @@ export default function Estimate() {
           <FB icon="phase" label="차수분개" title="차수공사 분개" to="/phase" />
         </Group>
         <Group label="출력">
-          <FB icon="excel" label="엑셀" title="내역서 + 원가계산서" onClick={() => exportXlsx(`${doc === 'start' ? '착공' : '설계'}내역서 — ${s.info.name}.xlsx`, docBook(doc === 'start' ? '착공내역서' : '설계내역서', sheet, cost)).then((ok) => toast(ok ? '엑셀 파일을 내려받았습니다' : '내려받기가 막혀 있습니다'))} />
+          <FB icon="excel" label="엑셀" title="설계·착공 원가계산서·총괄표·내역서 + 일위대가·단가산출·자재·노임 (모두 수식으로 연결)" onClick={() => exportXlsx(`${s.info.name} — 설계·착공내역서.xlsx`, projectBook(s)).then((ok) => toast(ok ? '엑셀 파일을 내려받았습니다' : '내려받기가 막혀 있습니다'))} />
+          <FB icon="pdf" label="PDF" title="표준 양식으로 인쇄 — 인쇄 창에서 PDF로 저장" onClick={() => (printBook(`${s.info.name} — 설계·착공내역서`, projectBook(s)) ? toast('인쇄 창에서 "PDF로 저장"을 고르세요') : toast('이 화면에서는 인쇄 창이 막혀 있습니다'))} />
         </Group>
       </>}
       info={<>
@@ -349,7 +354,8 @@ export default function Estimate() {
               <div className="n">{won(a.m)}</div>
               {grp ? <div className="n" /> : cell(fr, 'eu', won(l.eu), 'n')}
               <div className="n">{won(a.e)}</div>
-              <div>{l.ref && <Link className="lk" style={l.link ? undefined : { opacity: .5, textDecoration: 'line-through' }} title={l.link ? `${l.ref}에 연결 — 근거를 고치면 단가가 바뀝니다` : '연결 해제 (직접 단가)'} to={l.ref.startsWith('단산') ? `/calc#${l.ref}` : l.ref.startsWith('견적') ? '/quote' : `/unit?no=${l.ref}`} onClick={(e) => e.stopPropagation()}>{l.ref}</Link>}</div>
+              <div>{l.ref && <Link className="lk" style={l.link ? undefined : { opacity: .5, textDecoration: 'line-through' }} title={l.link ? `${l.ref}에 연결 — 근거를 고치면 단가가 바뀝니다` : '연결 해제 (직접 단가)'} to={l.ref.startsWith('단산') ? `/calc#${l.ref}` : l.ref.startsWith('견적') ? '/quote' : l.ref.startsWith(MAT_REF) ? '/material' : `/unit?no=${l.ref}`} onClick={(e) => e.stopPropagation()}>{l.ref.startsWith(MAT_REF) ? '자재단가' : l.ref}</Link>}
+                {tags(l) && <span className="sub" style={{ marginLeft: 4, fontSize: 11, opacity: .75 }}>{tags(l)}</span>}</div>
             </div>
           );
         })}

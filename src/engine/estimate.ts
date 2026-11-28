@@ -10,7 +10,7 @@ export function add(a: Amount, b: Amount): Amount {
 /** 항목 한 줄의 금액 — 비목별로 수량 × 단가를 원 미만 버리고, 합계는 세 금액의 합 */
 export function lineAmount(line: Line): Amount {
   if (line.children && line.children.length) {
-    return line.children.reduce((s, c) => add(s, lineAmount(c)), ZERO);
+    return line.children.reduce((s, c) => (c.memo ? s : add(s, lineAmount(c))), ZERO);
   }
   const l = floor(line.qty * line.lu);
   const m = floor(line.qty * line.mu);
@@ -23,9 +23,7 @@ export function unitTotal(line: Line): number {
 }
 
 export function sectionAmount(sheet: Sheet, section: Sheet['sections'][number]['section']): Amount {
-  const s = sheet.sections.find((x) => x.section === section);
-  if (!s) return ZERO;
-  return s.lines.reduce((acc, l) => add(acc, lineAmount(l)), ZERO);
+  return sheet.sections.filter((x) => x.section === section).reduce((a, s) => s.lines.reduce((acc, l) => (l.memo ? acc : add(acc, lineAmount(l))), a), ZERO);
 }
 
 export function mapLines(lines: Line[], fn: (l: Line) => Line): Line[] {
@@ -39,19 +37,56 @@ export function mapSheet(sheet: Sheet, fn: (l: Line) => Line): Sheet {
   return { sections: sheet.sections.map((s) => ({ ...s, lines: mapLines(s.lines, fn) })) };
 }
 
-/** 단가에 비율을 곱해 원 미만 버림 (설계 → 착공 낙찰률, 착공 → 하도급 하도급율) */
-export function applyRate(sheet: Sheet, rate: number, opts: { skipSupplied?: boolean } = {}): Sheet {
+/**
+ * 단가에 비율을 곱해 원 미만 버림 (설계 → 착공 낙찰률, 착공 → 하도급 하도급율)
+ * skipSupplied: 관급자재대·폐기물처리비는 그대로 (원가계산서 경비 묶음 cost 는 곱한다)
+ * start: 설계 → 착공 — 줄의 착공 단가(startUnit)·낙찰률 미적용(noRate)을 따른다
+ */
+export function applyRate(sheet: Sheet, rate: number, opts: { skipSupplied?: boolean; start?: boolean } = {}): Sheet {
+  const out = applyRateOnly(sheet, rate, opts);
+  return opts.start ? applyStartPct(out) : out;
+}
+
+/** 착공 % 줄 — 같은 공종 다른 줄(참고 줄 포함) 의 착공 금액 × % */
+function applyStartPct(sheet: Sheet): Sheet {
+  return mapSheet(sheet, (g) => {
+    if (!g.children?.some((c) => c.startPct)) return g;
+    const sum = { l: 0, m: 0, e: 0, t: 0 };
+    for (const c of g.children) {
+      if (c.startPct || c.children) continue;
+      const a = lineAmount(c);
+      sum.l += a.l; sum.m += a.m; sum.e += a.e; sum.t += a.t;
+    }
+    return { ...g, children: g.children.map((c) => {
+      if (!c.startPct) return c;
+      const v = floor((sum[c.startPct.of] * c.startPct.pct) / 100);
+      return { ...c, qty: 1, lu: c.startPct.to === 'l' ? v : 0, mu: c.startPct.to === 'm' ? v : 0, eu: c.startPct.to === 'e' ? v : 0 };
+    }) };
+  });
+}
+
+function applyRateOnly(sheet: Sheet, rate: number, opts: { skipSupplied?: boolean; start?: boolean }): Sheet {
   return {
     sections: sheet.sections.map((s) => {
-      if (opts.skipSupplied && s.section !== 'main') return s;
+      const skip = opts.skipSupplied && (s.section === 'supplied' || s.section === 'waste');
       return {
         ...s,
-        lines: mapLines(s.lines, (l) =>
-          l.children ? l : { ...l, lu: floor(l.lu * rate), mu: floor(l.mu * rate), eu: floor(l.eu * rate) },
-        ),
+        lines: mapLines(s.lines, (l) => {
+          if (l.children) return l;
+          if (opts.start && l.startUnit) return { ...l, ...l.startUnit };
+          if (skip || (opts.start && l.noRate)) return l;
+          return { ...l, lu: floor(l.lu * rate), mu: floor(l.mu * rate), eu: floor(l.eu * rate) };
+        }),
       };
     }),
   };
+}
+
+/** 원가계산서 경비 묶음 (cost 구역의 맨 위 공종) — 비목 이름 · 금액 · 이윤 제외 */
+export interface CostLine { id: string; label: string; amount: number; noProfit?: boolean }
+export function costLines(sheet: Sheet): CostLine[] {
+  return sheet.sections.filter((s) => s.section === 'cost').flatMap((s) => s.lines)
+    .map((l) => ({ id: l.id, label: l.name, amount: lineAmount(l).t, ...(l.noProfit ? { noProfit: true } : {}) }));
 }
 
 /** 트리를 화면용 평면 목록으로. depth와 조상 id를 같이 준다. */

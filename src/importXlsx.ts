@@ -1,6 +1,9 @@
 // 엑셀 가져오기 — 시트마다 종류(내역서·일위대가·총괄표·단가…)를 정하고, 열을 항목에 맞춰(매핑) 읽는다.
 import XLSX from 'xlsx-js-style';
-import { newId, parseNum, normName, type Line, type Sheet, type Section, type ULine, type UnitDef, type CalcDef, type Wage, type Mat, type CostRates } from './engine';
+import {
+  newId, parseNum, normName, lineAmount, computeUnits, basisPrice, MAT_REF,
+  type Line, type Sheet, type Section, type ULine, type UnitDef, type CalcDef, type Wage, type Mat, type CostRates, type ExtraItem, type ExtraBase, type Basis,
+} from './engine';
 
 export type Raw = (string | number | null | undefined)[];
 const norm = (v: unknown) => String(v ?? '').replace(/\s+/g, '');
@@ -36,12 +39,13 @@ export const FIELDS: Record<SheetKind, Field[]> = {
   machSum: [F('no', '번호', ['no', '번호']), F('name', '품명', ['품명', '명칭'], { need: true }), F('spec', '규격', ['규격']), F('unit', '단위', ['단위']), F('l', '노무비', ['노무비']), F('m', '재료비', ['재료비']), F('e', '경비', ['경비'])],
   mat: [F('name', '품명', ['품명'], { need: true }), F('spec', '규격', ['규격']), F('unit', '단위', ['단위']), F('price', '단가', ['적용단가', '단가'], { need: true })],
   labor: [F('name', '직종', ['품명', '직종'], { need: true }), F('price', '노임', ['적용단가', '노임', '단가'], { need: true })],
-  cost: [F('label', '비목', ['비목'], { need: true }), F('rate', '요율', ['요율'], { need: true })],
+  cost: [F('label', '비목', ['비목'], { need: true }), F('rate', '요율', ['요율'], { need: true }), F('amt', '금액', ['금액']), F('basis', '산출근거', ['산출근거'])],
 };
 
-export type Rule = 'auto' | 'mark' | 'indent' | 'noprice' | 'level';
+export type Rule = 'auto' | 'mark' | 'indent' | 'noprice' | 'level' | 'number';
 export const RULE_LABEL: Record<Rule, string> = {
   auto: '자동', mark: '공종 기호(● ○ ◈ ■ ㅇ …)가 있으면 공종', indent: '들여쓰기 — 다음 줄이 더 깊으면 공종', noprice: '단가가 없는 줄은 공종', level: 'L(레벨) 열에 값이 있으면 공종',
+  number: '공종 번호(1 · 1.1 · 1.1.1)의 점 개수로 단계 — 단가 없는 줄이 공종',
 };
 
 export interface SheetCfg {
@@ -180,6 +184,12 @@ export interface Parsed {
   mats?: Record<string, Mat>;
   rates?: Partial<CostRates>;
   chong?: { name: string; t: number }[];
+  /** 원가계산서에서 찾은 추가 비목 (석면분담금 · 임금채권부담금 …) */
+  extraCost?: ExtraItem[];
+  /** 원가계산서의 산업안전보건관리비 기초액 · 관급자재 포함 */
+  costOpt?: { safetyBase?: number; safetySupplied?: boolean };
+  /** 원가계산서의 도급액 · 총공사비 (확인용) */
+  costTotals?: { J?: number; L?: number };
 }
 
 const SUM_WORDS = /^(계|소계|합계|총계|누계|순공사비계?|공사비계|직접공사비계?)$/;
@@ -187,7 +197,8 @@ const MARKS = /^[●○◈■□◆◇▶▷ㅇㆍ·◎※]/;
 
 function cell(r: Raw, c: number | undefined) { return c === undefined || c < 0 ? '' : r[c]; }
 
-export function parseSheet(rows: Raw[], cfg: SheetCfg, ctx: { wages: Record<string, Wage> } = { wages: {} }): Parsed {
+export interface Ctx { wages: Record<string, Wage>; mats?: Record<string, Mat>; calcs?: CalcDef[] }
+export function parseSheet(rows: Raw[], cfg: SheetCfg, ctx: Ctx = { wages: {} }): Parsed {
   const g = (r: Raw, k: string) => cell(r, cfg.map[k]);
   const body = rows.slice(cfg.start, cfg.end + 1).map((r, i) => ({ r, i: cfg.start + i }));
   switch (cfg.kind) {
@@ -231,8 +242,10 @@ export function parseSheet(rows: Raw[], cfg: SheetCfg, ctx: { wages: Record<stri
       for (const { r } of body) {
         const name = txt(g(r, 'name'));
         if (!name) continue;
+        // 적용단가 열이 따로 있고 값이 있으면 그 값 (음수 — 고철 등 작업설 — 도 그대로)
+        const applied = cfg.map.price >= 0 && !priceCols.includes(cfg.map.price) ? num(g(r, 'price')) : 0;
         const ps = (priceCols.length ? priceCols : [cfg.map.price]).map((c) => num(cell(r, c))).filter((p) => p > 0);
-        const price = ps.length ? Math.min(...ps) : 0;
+        const price = applied || (ps.length ? Math.min(...ps) : 0);
         const spec = txt(g(r, 'spec'));
         const key = `${normName(name)}|${normName(spec)}`;
         mats[key] = { key, name, spec, unit: txt(g(r, 'unit')), price };
@@ -259,31 +272,73 @@ export function parseSheet(rows: Raw[], cfg: SheetCfg, ctx: { wages: Record<stri
       ];
       const rates: Partial<CostRates> = {};
       const pv: Preview[] = [];
+      const extraCost: ExtraItem[] = [];
+      const costOpt: NonNullable<Parsed['costOpt']> = {};
+      const costTotals: NonNullable<Parsed['costTotals']> = {};
       for (const { r } of body) {
         // 비목 칸이 여러 칸에 나뉜 양식: 매핑한 열부터 오른쪽 세 칸까지 글을 붙여 본다
         const c0 = cfg.map.label;
         const label = norm([0, 1, 2].map((k) => cell(r, c0 + k)).join('')) || norm(g(r, 'label'));
         const raw = g(r, 'rate');
+        const basis = txt(g(r, 'basis'));
+        if (/도급액$/.test(label) && costTotals.J === undefined && num(g(r, 'amt'))) costTotals.J = num(g(r, 'amt'));
+        if (/총공사비$/.test(label) && costTotals.L === undefined && num(g(r, 'amt'))) costTotals.L = num(g(r, 'amt'));
         if (!label || raw === '' || raw == null) continue;
         let v = typeof raw === 'number' ? raw : Number(String(raw).replace(/[^0-9.]/g, ''));
         if (!v) continue;
         if (typeof raw === 'string' && raw.includes('%')) v /= 100;
         else if (v > 1) v /= 100;
+        v = +v.toFixed(10);
         const hit = KEYS.find(([re]) => re.test(label));
-        if (!hit || rates[hit[1]] !== undefined) continue;
+        if (!hit) {
+          // 표준 비목이 아닌 요율 비목 (석면분담금 · 임금채권부담금 …) — 산출근거의 기준으로 추가 비목
+          const base = extraBaseOf(basis);
+          const name = txt([0, 1, 2].map((k) => cell(r, c0 + k)).filter((x) => txt(x)).pop()).replace(/\s+/g, '');
+          if (base && name && !extraCost.some((x) => x.label === name)) {
+            extraCost.push({ id: newId('x'), label: name, where: 'exp', base, rate: v });
+            pv.push({ tag: '추가 비목', depth: 0, cells: [name, `${+(v * 100).toFixed(4)}%`, basis] });
+          }
+          continue;
+        }
+        if (rates[hit[1]] !== undefined) continue;
         rates[hit[1]] = v;
+        if (hit[1] === 'safety') {
+          // ((A + 4) + (J-…)/1.1) × 요율 + 3300000 — 기초액 · 관급자재 포함
+          const c = basis.replace(/\s+/g, '').match(/\+([\d,]{4,})$/);
+          if (c) costOpt.safetyBase = num(c[1]);
+          if (/\/1\.1|÷1\.1|관급|\bJ\b/.test(basis.replace(/\s+/g, ''))) costOpt.safetySupplied = true;
+        }
         pv.push({ tag: '요율', depth: 0, cells: [label, `${+(v * 100).toFixed(4)}%`] });
       }
-      return { rates, preview: pv, note: ['찾은 요율을 이 공사의 원가계산서 요율로 씁니다'] };
+      const note = ['찾은 요율을 이 공사의 원가계산서 요율로 씁니다'];
+      if (extraCost.length) note.push(`표준 비목이 아닌 요율 비목 ${extraCost.length}개는 경비 추가 비목으로 넣습니다`);
+      if (costOpt.safetyBase || costOpt.safetySupplied) note.push(`산업안전보건관리비: ${costOpt.safetySupplied ? '관급자재 포함(1.2배 한도) · ' : ''}기초액 ${(costOpt.safetyBase ?? 0).toLocaleString()}원`);
+      return { rates, extraCost, costOpt, costTotals, preview: pv, note };
     }
     default: return { preview: [], note: [] };
   }
 }
 
+/** "B × 0.006%" · "(A + B) × …" 같은 산출근거에서 기준 금액 */
+export function extraBaseOf(basis: string): ExtraBase | undefined {
+  const b = basis.replace(/\s+/g, '').replace(/[xX]/g, '×');
+  if (/^\(?A\+4\+6\)?×/.test(b)) return 'A+dl+exp';
+  if (/^\(?A\+4\)?×/.test(b)) return 'A+dl';
+  if (/^\(?A\+B\)?×/.test(b)) return 'A+B';
+  if (/^\(?D\+E\)?×/.test(b)) return 'D+gen';
+  if (/^\(?D\)?×/.test(b)) return 'D';
+  if (/^\(?B\)?×/.test(b)) return 'B';
+  if (/^\(?A\)?×/.test(b)) return 'A';
+  if (/^\(?4\)?×/.test(b)) return 'dl';
+  if (/^\(?6\)?×/.test(b)) return 'exp';
+  return undefined;
+}
+
 function parseNae(body: { r: Raw; i: number }[], cfg: SheetCfg, g: (r: Raw, k: string) => unknown): Parsed {
-  type Row = { r: Raw; name: string; raw: string; indent: number; mark: string; L: number; qty: number; unit: string; spec: string; lu: number; mu: number; eu: number; priced: boolean };
+  type Row = { r: Raw; name: string; raw: string; indent: number; mark: string; L: number; qty: number; unit: string; spec: string; lu: number; mu: number; eu: number; priced: boolean; ta: number; amtNote?: string };
   const rows: Row[] = [];
   const note: string[] = [];
+  let amtMode = 0;
   for (const { r } of body) {
     const raw = String(g(r, 'name') ?? '');
     let name = raw.trim();
@@ -292,22 +347,37 @@ function parseNae(body: { r: Raw; i: number }[], cfg: SheetCfg, g: (r: Raw, k: s
     let mark = txt(g(r, 'mark'));
     const mk = name.match(MARKS);
     if (mk) { mark = mark || mk[0]; name = name.replace(MARKS, '').trim(); }
-    const qty = num(g(r, 'qty'));
+    let qty = num(g(r, 'qty'));
+    let unit = txt(g(r, 'unit'));
     let lu = num(g(r, 'lu')), mu = num(g(r, 'mu')), eu = num(g(r, 'eu'));
+    const la = num(g(r, 'la')), ma = num(g(r, 'ma')), ea = num(g(r, 'ea'));
+    let amtNote: string | undefined;
     // 단가가 없고 금액만 있으면 금액 ÷ 수량
     if (!lu && !mu && !eu && qty) {
-      const la = num(g(r, 'la')), ma = num(g(r, 'ma')), ea = num(g(r, 'ea'));
       if (la || ma || ea) { lu = la / qty; mu = ma / qty; eu = ea / qty; }
       else { const tu = num(g(r, 'tu')) || num(g(r, 'ta')) / qty; mu = tu || 0; }
+    } else if (qty && (la || ma || ea)) {
+      // 금액이 수량 × 단가와 다른 줄 (조달수수료 0.54 % · 기술사용료 8 % 처럼 금액을 직접 쓴 줄) — 금액을 그대로 두고 수량 1 식으로
+      const off = (u: number, a: number) => Math.abs(Math.trunc(qty * u + (qty * u < 0 ? -1e-9 : 1e-9)) - a) > 1;
+      if (off(lu, la) || off(mu, ma) || off(eu, ea)) {
+        amtNote = `원본 ${qty.toLocaleString()} ${unit} × ${(lu + mu + eu).toLocaleString()}`;
+        qty = 1; unit = '식'; lu = la; mu = ma; eu = ea; amtMode++;
+      }
     }
-    rows.push({ r, name, raw, indent: raw.length - raw.trimStart().length, mark, L: Number(g(r, 'L')) || 0, qty, unit: txt(g(r, 'unit')), spec: txt(g(r, 'spec')), lu, mu, eu, priced: !!(lu || mu || eu) });
+    rows.push({ r, name, raw, indent: raw.length - raw.trimStart().length, mark, L: Number(g(r, 'L')) || 0, qty, unit, spec: txt(g(r, 'spec')), lu, mu, eu, priced: !!(lu || mu || eu), ta: num(g(r, 'ta')), amtNote });
   }
+  if (amtMode) note.push(`금액이 수량 × 단가와 다른 줄 ${amtMode}개는 금액 그대로 수량 1 식으로 넣었습니다 (원래 수량은 비고에)`);
+  const NUM = /^\d+(\.\d+)*\.?$/;
   let rule = cfg.rule;
   if (rule === 'auto') {
     const marked = rows.filter((x) => /^[●○◈■□◆◇ㅇ]/.test(x.mark)).length;
+    const numbered = rows.filter((x) => NUM.test(x.mark) && !x.priced && !x.qty).length;
     const indented = new Set(rows.map((x) => x.indent)).size > 1;
     // 공종 기호가 맨 위 한두 줄에만 있고 들여쓰기가 있으면 들여쓰기로
-    if (marked > 2 || (marked && !indented)) rule = 'mark';
+    const dotted = numbered >= 2 && rows.some((x) => /\./.test(x.mark) && NUM.test(x.mark));
+    if (marked > 2) rule = 'mark';
+    else if (dotted && !indented) rule = 'number';
+    else if (marked && !indented) rule = 'mark';
     else if (indented) rule = 'indent';
     else if (cfg.map.L >= 0 && rows.some((x) => x.L)) rule = 'level';
     else rule = 'noprice';
@@ -321,21 +391,28 @@ function parseNae(body: { r: Raw; i: number }[], cfg: SheetCfg, g: (r: Raw, k: s
     if (rule === 'level') return x.L > 0;
     return !x.priced && !x.qty;
   };
+  const sections: Record<Section, Line[]> = { main: [], supplied: [], waste: [], cost: [] };
+  let sec: Section = 'main';
+  const stack: { line: Line; d: number }[] = [];
   const depthOf = (x: Row, grp: boolean): number => {
     if (rule === 'mark') return grp ? markDepth(x.mark) : 99;
     if (rule === 'indent') return indents.indexOf(x.indent);
     if (rule === 'level') return grp ? Math.max(0, 3 - x.L) : 99;
+    if (rule === 'number') {
+      if (!grp) return 99;
+      // 번호 없는 공종(공사명 · 교량명)은 바로 위 공종 아래
+      if (!NUM.test(x.mark)) return stack.length ? stack[stack.length - 1].d + 1 : 0;
+      return x.mark.replace(/\.$/, '').split('.').length;
+    }
     return grp ? 1 : 99;
   };
-  const sections: Record<Section, Line[]> = { main: [], supplied: [], waste: [] };
-  let sec: Section = 'main';
-  const stack: { line: Line; d: number }[] = [];
   const preview: Preview[] = [];
+  const gAmt = new Map<string, number>();
   const mk = (x: Row, children?: Line[]): Line => ({
     id: newId(children ? 'g' : 'n'), level: (children ? (x.L || (stack.length === 0 ? 3 : stack.length === 1 ? 2 : 1)) : 0) as Line['level'],
-    mark: children ? (stack.length === 0 ? '●' : '○') : x.mark, name: x.name, spec: x.spec, unit: x.unit,
+    mark: children ? (rule === 'number' && NUM.test(x.mark) ? x.mark : stack.length === 0 ? '●' : '○') : x.mark, name: x.name, spec: x.spec, unit: x.unit,
     qty: children ? 0 : x.qty, lu: children ? 0 : x.lu, mu: children ? 0 : x.mu, eu: children ? 0 : x.eu, children,
-    note: txt(g(x.r, 'note')) || undefined,
+    note: [txt(g(x.r, 'note')), x.amtNote].filter(Boolean).join(' · ') || undefined,
   });
   let roots = 0;
   rows.forEach((x, k) => {
@@ -345,12 +422,16 @@ function parseNae(body: { r: Raw; i: number }[], cfg: SheetCfg, g: (r: Raw, k: s
     else if (grp && /^폐기물/.test(key) && depthOf(x, true) === 0) { sec = 'waste'; stack.length = 0; }
     const d = depthOf(x, grp);
     while (stack.length && stack[stack.length - 1].d >= d) stack.pop();
+    // 관급자재대 · 폐기물처리비 다음의 맨 위 공종 (품질시험비 · 안전관리비 · 기술사용료 …) 은 원가계산서 경비 묶음
+    if (grp && !stack.length && sec !== 'main' && !/^(관급|폐기물)/.test(key)) sec = 'cost';
     if (grp) {
       const line = mk(x, []);
+      if (sec === 'cost' && !stack.length && /기술(사용)?료|외주가공/.test(key)) line.noProfit = true;
+      if (x.ta) gAmt.set(line.id, x.ta);
       if (stack.length) stack[stack.length - 1].line.children!.push(line);
       else { sections[sec].push(line); roots++; }
       stack.push({ line, d });
-      preview.push({ tag: '공종', depth: stack.length - 1, cells: [x.name, x.spec, '', '', '', '', ''] });
+      preview.push({ tag: sec === 'cost' && stack.length === 1 ? '경비 묶음' : '공종', depth: stack.length - 1, cells: [x.name, x.spec, '', '', '', '', ''] });
     } else {
       const line = mk(x);
       if (stack.length) stack[stack.length - 1].line.children!.push(line);
@@ -358,11 +439,26 @@ function parseNae(body: { r: Raw; i: number }[], cfg: SheetCfg, g: (r: Raw, k: s
       preview.push({ tag: '항목', depth: stack.length, cells: [x.name, x.spec, x.qty, x.unit, x.lu, x.mu, x.eu], warn: x.qty ? undefined : '수량 0' });
     }
   });
+  // 공종 금액과 맞지 않으면, 한 줄을 빼서 맞는 경우 그 줄을 참고 줄로 (기술사용료의 대상 금액 줄 등)
+  let memos = 0;
+  const check = (ls: Line[]) => ls.forEach((l) => {
+    if (!l.children) return;
+    check(l.children);
+    const want = gAmt.get(l.id);
+    if (!want) return;
+    const t = lineAmount(l).t;
+    if (t === want) return;
+    const c = l.children.find((c) => !c.children && t - lineAmount(c).t === want);
+    if (c) { c.memo = true; memos++; }
+  });
+  Object.values(sections).forEach(check);
+  if (memos) note.push(`공종 금액에 들어가지 않는 참고 줄 ${memos}개를 찾았습니다 (금액은 보이지만 합계에서 뺌)`);
+  if (sections.cost.length) note.push(`원가계산서 경비 묶음: ${sections.cost.map((l) => l.name + (l.noProfit ? '(이윤 제외)' : '')).join(' · ')}`);
   if (roots > 1 && sections.main.length > 1) note.push('맨 위 공종이 여러 개라 공사명 아래로 묶습니다');
   return { lines: sections, preview, note };
 }
 
-function parseUnit(body: { r: Raw; i: number }[], cfg: SheetCfg, g: (r: Raw, k: string) => unknown, ctx: { wages: Record<string, Wage> }): Parsed {
+function parseUnit(body: { r: Raw; i: number }[], cfg: SheetCfg, g: (r: Raw, k: string) => unknown, ctx: Ctx): Parsed {
   const units: UnitDef[] = [];
   const unitTotals: Record<string, { l: number; m: number; e: number }> = {};
   const wages: Record<string, Wage> = {};
@@ -395,7 +491,8 @@ function parseUnit(body: { r: Raw; i: number }[], cfg: SheetCfg, g: (r: Raw, k: 
     const ref = note.match(/일위\s*(\d+)/), refC = note.match(/(?:단산|단가)\s*(\d+)/), refM = note.match(/기계\s*(\d+)/);
     if (unit === '%' || /의$/.test(spec)) {
       const col: 'l' | 'm' | 'e' = la ? 'l' : ma ? 'm' : ea ? 'e' : lu ? 'l' : mu ? 'm' : 'e';
-      ln = { id, kind: 'pct', name, spec: spec || '노무비의', unit: '%', qty, col }; tag = '%';
+      const of: ULine['of'] = /^경비/.test(spec) ? 'e' : /^재료/.test(spec) ? 'm' : /^(합계|금액|계)/.test(spec) ? 't' : undefined;
+      ln = { id, kind: 'pct', name, spec: spec || '노무비의', unit: '%', qty, col, ...(of ? { of } : {}) }; tag = '%';
     } else if (ref) { ln = { id, kind: 'unit', ref: `제${ref[1]}호표`, name, spec, unit, qty }; tag = `일위${ref[1]}`; }
     else if (refC) { ln = { id, kind: 'calc', ref: `단산${refC[1]}`, name, spec, unit, qty }; tag = `단산${refC[1]}`; }
     else if (refM) { ln = { id, kind: 'calc', ref: `기계${refM[1]}`, name, spec, unit, qty }; tag = `기계${refM[1]}`; }
@@ -404,9 +501,25 @@ function parseUnit(body: { r: Raw; i: number }[], cfg: SheetCfg, g: (r: Raw, k: 
       if (!ctx.wages[key] && !wages[key]) wages[key] = { name, unit: '인', old: lu, cur: null, use: 'old', code: '' };
       ln = { id, kind: 'labor', ref: name, name, spec, unit, qty }; tag = '노임';
     } else if (mu && !lu && !eu) {
-      const key = `${normName(name)}|${normName(spec)}`;
-      if (!mats[key]) mats[key] = { key, name, spec, unit, price: mu };
+      let key = `${normName(name)}|${normName(spec)}`;
+      // 자재단가 시트에 같은 자재(이름 같고 단가 같음)가 있으면 그것에 연결 — 규격 표기가 조금 달라도
+      const known = ctx.mats?.[key]?.price === mu ? ctx.mats[key] : Object.values(ctx.mats ?? {}).find((m) => normName(m.name) === normName(name) && m.price === mu);
+      if (known) key = known.key;
+      else if (!mats[key]) mats[key] = { key, name, spec, unit, price: mu };
       ln = { id, kind: 'mat', ref: key, name, spec, unit, qty }; tag = '자재';
+    } else if ([lu, mu, eu].filter((x) => x).length === 1 && qty) {
+      // 한 비목만 있는 줄 — 자재단가(다른 비목 칸) · 기계경비/단산 총괄표에 이름·단가가 같은 것이 있으면 연결
+      const col: 'l' | 'm' | 'e' = lu ? 'l' : mu ? 'm' : 'e';
+      const price = lu || mu || eu;
+      const mat = Object.values(ctx.mats ?? {}).find((m) => normName(m.name) === normName(name) && m.price === price);
+      const calc = (ctx.calcs ?? []).find((c) => normName(c.name).startsWith(normName(name)) && c[col] === price && [c.l, c.m, c.e].filter((x) => x).length === 1);
+      if (mat) { ln = { id, kind: 'mat', ref: mat.key, name, spec, unit, qty, ...(col !== 'm' ? { col } : {}) }; tag = '자재'; }
+      else if (calc) { ln = { id, kind: 'calc', ref: calc.no, name, spec, unit, qty }; tag = calc.no; }
+      else {
+        cur.lines.push({ id: id + col, kind: 'fixed', col, name, spec, unit, qty: 1, amt: la || ma || ea || Math.floor(qty * price * 10) / 10 });
+        preview.push({ tag: '금액', depth: 1, cells: [name, spec, qty, unit, lu, mu, eu] });
+        continue;
+      }
     } else {
       // 비목이 섞인 줄은 비목별 금액으로
       const add: ULine[] = [];
@@ -428,21 +541,46 @@ function parseUnit(body: { r: Raw; i: number }[], cfg: SheetCfg, g: (r: Raw, k: 
 export interface ImportOut {
   design?: Sheet;
   units: UnitDef[]; calcs: CalcDef[]; wages: Record<string, Wage>; mats: Record<string, Mat>; rates: Partial<CostRates>;
+  /** 원가계산서의 추가 비목 */
+  extraCost: ExtraItem[];
+  /** 산업안전보건관리비 기초액 · 관급자재 포함 */
+  costOpt?: { safetyBase?: number; safetySupplied?: boolean };
+  /** 호표 줄 금액 자릿수 (호표 합계가 엑셀과 맞는 쪽) */
+  lineDigits?: number;
+  /** 원가계산서의 도급액 · 총공사비 (확인용 — 도급액 맞추기에 씀) */
+  costTotals?: { J?: number; L?: number };
   report: string[];
 }
 
-export function combine(book: Book, cfgs: SheetCfg[], rootName: string, base: { wages: Record<string, Wage> }): ImportOut {
-  const parsed = book.sheets.map((s, i) => (cfgs[i].kind === 'skip' ? null : parseSheet(s.rows, cfgs[i], base)));
-  const out: ImportOut = { units: [], calcs: [], wages: {}, mats: {}, rates: {}, report: [] };
-  // 기초: 노임 · 자재 먼저 (호표 줄이 쓸 수 있게)
-  parsed.forEach((p) => { if (p?.wages) Object.assign(out.wages, p.wages); if (p?.mats) Object.assign(out.mats, p.mats); if (p?.rates) Object.assign(out.rates, p.rates); });
+export function combine(book: Book, cfgs: SheetCfg[], rootName: string, base: Ctx): ImportOut {
+  // 기초: 노임 · 자재 먼저 읽어 두고 (호표 줄이 같은 노임·자재에 연결되게), 나머지 시트를 읽는다
+  const first = (k: SheetKind) => k === 'mat' || k === 'labor';
+  const parsed: (Parsed | null)[] = book.sheets.map(() => null);
+  book.sheets.forEach((s, i) => { if (first(cfgs[i].kind)) parsed[i] = parseSheet(s.rows, cfgs[i], base); });
+  const ctx: Ctx = { wages: { ...base.wages }, mats: { ...(base.mats ?? {}) } };
+  parsed.forEach((p) => { if (p?.wages) Object.assign(ctx.wages, p.wages); if (p?.mats) Object.assign(ctx.mats!, p.mats); });
+  // 단가산출 · 기계경비 · 일위대가 총괄표 다음에 호표 상세와 내역서 (호표 줄이 기계경비·단산 총괄 값에 연결되게)
+  const sums = (k: SheetKind) => k === 'calcSum' || k === 'machSum' || k === 'unitSum';
+  book.sheets.forEach((s, i) => { if (sums(cfgs[i].kind)) parsed[i] = parseSheet(s.rows, cfgs[i], ctx); });
+  ctx.calcs = parsed.flatMap((p, i) => (p && (cfgs[i].kind === 'calcSum' || cfgs[i].kind === 'machSum') ? p.calcs ?? [] : []));
+  book.sheets.forEach((s, i) => { if (cfgs[i].kind !== 'skip' && !first(cfgs[i].kind) && !sums(cfgs[i].kind)) parsed[i] = parseSheet(s.rows, cfgs[i], ctx); });
+  const out: ImportOut = { units: [], calcs: [], wages: {}, mats: {}, rates: {}, extraCost: [], report: [] };
+  parsed.forEach((p) => {
+    if (p?.wages) Object.assign(out.wages, p.wages);
+    if (p?.mats) Object.assign(out.mats, p.mats);
+    if (p?.rates) Object.assign(out.rates, p.rates);
+    if (p?.extraCost) for (const x of p.extraCost) if (!out.extraCost.some((y) => y.label === x.label)) out.extraCost.push(x);
+    if (p?.costOpt && (p.costOpt.safetyBase || p.costOpt.safetySupplied)) out.costOpt = { ...out.costOpt, ...p.costOpt };
+    if (p?.costTotals && (p.costTotals.J || p.costTotals.L)) out.costTotals = out.costTotals ?? p.costTotals;
+  });
   const unitSum: Record<string, { l: number; m: number; e: number; def: CalcDef }> = {};
+  const detail: Record<string, { l: number; m: number; e: number }> = {};
   parsed.forEach((p, i) => {
     if (!p) return;
     const kind = cfgs[i].kind;
     if (kind === 'unitSum') p.calcs?.forEach((c) => { unitSum[c.no] = { l: c.l, m: c.m, e: c.e, def: c }; });
     if (kind === 'calcSum' || kind === 'machSum') out.calcs.push(...(p.calcs ?? []));
-    if (kind === 'unit') out.units.push(...(p.units ?? []));
+    if (kind === 'unit') { out.units.push(...(p.units ?? [])); Object.assign(detail, p.unitTotals ?? {}); }
   });
   // 상세가 없는 호표는 총괄표 금액으로
   for (const [no, v] of Object.entries(unitSum)) {
@@ -452,35 +590,79 @@ export function combine(book: Book, cfgs: SheetCfg[], rootName: string, base: { 
     out.units.push({ no, name, spec: spec.join(' '), unit: v.def.unit, lines, from: '엑셀 · 일위대가 총괄표 금액' });
   }
   out.units.sort((a, b) => Number(a.no.replace(/\D/g, '')) - Number(b.no.replace(/\D/g, '')));
+  // 근거 (가져온 노임·자재·호표·단산)
+  const basis = (digits?: number): Basis => ({ wages: { ...ctx.wages, ...out.wages }, mats: { ...ctx.mats, ...out.mats }, units: out.units, calcs: out.calcs, lineDigits: digits });
+  // 호표 줄 금액 자릿수 — 소수 1자리(기본) / 원 미만 버림 중 엑셀 호표 합계와 더 많이 맞는 쪽
+  const want = Object.keys(detail).length ? detail : Object.fromEntries(Object.entries(unitSum).map(([k, v]) => [k, v]));
+  const hits = (d: number) => { const uc = computeUnits(basis(d)); return Object.entries(want).filter(([no, t]) => { const u = uc.get(no)?.total; return u && u.l === Math.floor(t.l) && u.m === Math.floor(t.m) && u.e === Math.floor(t.e); }).length; };
+  if (out.units.some((u) => u.lines.some((l) => l.kind !== 'fixed'))) {
+    const h1 = hits(1), h0 = hits(0);
+    if (h0 > h1) out.lineDigits = 0;
+    // 합계가 다른 호표: 한 줄을 참고 줄(합계에서 뺌, % 기준에는 넣음)로 하면 맞는 경우 그렇게
+    let memos = 0;
+    const same = (no: string) => { const u = computeUnits(basis(out.lineDigits)).get(no)?.total, t = want[no]; return !!u && u.l === Math.floor(t.l) && u.m === Math.floor(t.m) && u.e === Math.floor(t.e); };
+    for (const no of Object.keys(want)) {
+      const u = out.units.find((x) => x.no === no);
+      if (!u || same(no)) continue;
+      for (const ln of u.lines) {
+        if (ln.kind === 'pct' || ln.kind === 'fixed') continue;
+        ln.memo = true;
+        if (same(no)) { memos++; break; }
+        delete ln.memo;
+      }
+    }
+    const n = Object.keys(want).length;
+    out.report.push(`호표 합계 ${Object.keys(want).filter(same).length}/${n}개가 엑셀과 같음${out.lineDigits === 0 ? ' (줄 금액 원 미만 버림)' : ''}${memos ? ` · 합계에 안 들어가는 기준 줄 ${memos}개` : ''}`);
+  }
   // 내역서
   const naeIdx = cfgs.findIndex((c) => c.kind === 'nae');
   if (naeIdx >= 0 && parsed[naeIdx]?.lines) {
     const L = parsed[naeIdx]!.lines!;
     const g = (name: string, children: Line[]): Line => ({ id: newId('g'), level: 3, mark: '●', name, spec: '', unit: '', qty: 0, lu: 0, mu: 0, eu: 0, children });
     // 맨 위가 공종 하나면 그대로 공사명 줄, 아니면 공사명 아래로 묶는다
-    const main = L.main.length === 1 && L.main[0].children ? [{ ...L.main[0], level: 3 as const, mark: '●' }] : [g(rootName, L.main)];
+    const main = L.main.length === 1 && L.main[0].children ? [{ ...L.main[0], level: 3 as const }] : [g(rootName, L.main)];
     const wrap = (ls: Line[], name: string) => (ls.length === 1 && ls[0].children ? ls : [g(name, ls)]);
     out.design = { sections: [
       { section: 'main', lines: main },
       { section: 'supplied', lines: L.supplied.length ? wrap(L.supplied, '관급자재대') : [g('관급자재대', [])] },
       { section: 'waste', lines: L.waste.length ? wrap(L.waste, '폐기물처리비') : [g('폐기물처리비', [])] },
+      ...(L.cost.length ? [{ section: 'cost' as const, lines: L.cost }] : []),
     ] };
-    // 비고의 근거 (제N호표 · 단산N · 일위N) 를 붙여 둔다 — 연결은 끈 채로 (단가는 엑셀 값 유지)
-    const refOf = (n?: string) => { if (!n) return undefined; const a = n.match(/제\s*(\d+)\s*호표|일위\s*(\d+)/); if (a) return `제${a[1] ?? a[2]}호표`; const b = n.match(/단산\s*(\d+)/); return b ? `단산${b[1]}` : undefined; };
-    const walk = (ls: Line[]): Line[] => ls.map((l) => (l.children ? { ...l, children: walk(l.children) } : { ...l, ref: refOf(l.note), link: false }));
+    // 비고의 근거 (제N호표 · 단산N · 일위N) 를 붙이고, 근거 값이 엑셀 단가와 같으면 연결한다 (다르면 엑셀 단가 유지)
+    const b = basis(out.lineDigits);
+    const uc = computeUnits(b);
+    const refOf = (n?: string) => { if (!n) return undefined; const a = n.match(/제\s*(\d+)\s*호표|일위\s*(\d+)/); if (a) return `제${a[1] ?? a[2]}호표`; const c = n.match(/단산\s*(\d+)/); return c ? `단산${c[1]}` : undefined; };
+    let linked = 0, differ = 0;
+    const link = (l: Line): Line => {
+      let ref = refOf(l.note);
+      if (!ref && !l.lu && !l.eu && l.mu) {
+        // 근거가 없는 자재 줄 — 자재단가에 이름·규격·단가가 같은 자재가 있으면 그 자재
+        const key = `${normName(l.name)}|${normName(l.spec)}`;
+        if (b.mats[key]?.price === l.mu) ref = MAT_REF + key;
+      }
+      if (!ref) return l;
+      const p = basisPrice(b, uc, ref);
+      if (p && p.l === l.lu && p.m === l.mu && p.e === l.eu) { linked++; return { ...l, ref, link: true }; }
+      if (p && !l.lu && !l.mu && l.eu && p.l + p.m + p.e === l.eu && (p.l || p.m)) { linked++; return { ...l, ref, link: true, asExpense: true }; }
+      if (p) differ++;
+      return { ...l, ref, link: false };
+    };
+    const walk = (ls: Line[]): Line[] => ls.map((l) => (l.children ? { ...l, children: walk(l.children) } : link(l)));
     out.design = { sections: out.design.sections.map((s) => ({ ...s, lines: walk(s.lines) })) };
+    if (linked || differ) out.report.push(`근거 연결 ${linked}줄${differ ? ` · 근거 값과 달라 엑셀 단가 유지 ${differ}줄` : ''}`);
   }
   // 보고
   const cnt = (k: SheetKind) => cfgs.filter((c) => c.kind === k).length;
   if (out.design) {
     const items = out.design.sections.flatMap((s) => s.lines).reduce(function n(a: number, l: Line): number { return l.children ? l.children.reduce(n, a) : a + 1; }, 0);
-    out.report.push(`내역서 항목 ${items}개`);
+    out.report.unshift(`내역서 항목 ${items}개`);
   }
   if (out.units.length) out.report.push(`일위대가 ${out.units.length}개`);
   if (out.calcs.length) out.report.push(`단가산출·기계경비 ${out.calcs.length}개`);
   if (Object.keys(out.mats).length) out.report.push(`자재 ${Object.keys(out.mats).length}종`);
   if (Object.keys(out.wages).length) out.report.push(`노임 ${Object.keys(out.wages).length}종`);
   if (Object.keys(out.rates).length) out.report.push(`요율 ${Object.keys(out.rates).length}개`);
+  if (out.extraCost.length) out.report.push(`추가 비목 ${out.extraCost.map((x) => x.label).join('·')}`);
   if (!out.report.length) out.report.push(cnt('chong') ? '총괄표만으로는 내역을 만들 수 없습니다 — 내역서 시트를 고르세요' : '가져올 시트를 고르세요');
   return out;
 }
