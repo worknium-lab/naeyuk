@@ -1,0 +1,57 @@
+# 적산프로그램 전용 로그인 서버 (DB + 로그인, 다른 프로그램과 계정을 나눠 쓰지 않음)
+#   만들기: bash server/up.sh   공사 자료는 여기 없음 — 쓰는 사람 브라우저 · 휴대폰에 저장
+name: ${STACK_NAME:-naeyuk-login}
+
+services:
+  db:
+    container_name: ${STACK_NAME:-naeyuk-login}-db
+    image: supabase/postgres:17.6.1.136
+    restart: unless-stopped
+    volumes:
+      - ./db/roles.sql:/docker-entrypoint-initdb.d/init-scripts/99-roles.sql:ro
+      - ./db/jwt.sql:/docker-entrypoint-initdb.d/init-scripts/99-jwt.sql:ro
+      - ./volumes/db/data:/var/lib/postgresql/data
+      - db-config:/etc/postgresql-custom
+    healthcheck: { test: ["CMD", "pg_isready", "-U", "postgres", "-h", "localhost"], interval: 5s, timeout: 5s, retries: 20 }
+    environment:
+      POSTGRES_HOST: /var/run/postgresql
+      PGPORT: 5432
+      POSTGRES_PORT: 5432
+      PGPASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      PGDATABASE: postgres
+      POSTGRES_DB: postgres
+      JWT_EXP: 3600
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf", "-c", "log_min_messages=fatal"]
+
+  auth:
+    image: supabase/gotrue:v2.197.0
+    restart: unless-stopped
+    depends_on: { db: { condition: service_healthy } }
+    healthcheck: { test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:9999/health"], interval: 5s, timeout: 5s, retries: 10 }
+    ports:   # 서버 안에서만: 127.0.0.1(점검) · 172.17.0.1(그룹웨어 nginx 컨테이너)
+      - "127.0.0.1:${AUTH_PORT:-8102}:9999"
+      - "${DOCKER_HOST_IP:-172.17.0.1}:${AUTH_PORT:-8102}:9999"
+    environment:
+      GOTRUE_RATE_LIMIT_HEADER: X-Client-Ip      # nginx 가 넣음. 한 주소에서 연달아 30번쯤 틀리면 잠시 막힘 (비밀번호 찍어보기 막기)
+      GOTRUE_RATE_LIMIT_TOKEN_REFRESH: "60"
+      GOTRUE_API_HOST: 0.0.0.0
+      GOTRUE_API_PORT: 9999
+      API_EXTERNAL_URL: ${SITE_URL:?}
+      GOTRUE_SITE_URL: ${SITE_URL:?}
+      GOTRUE_DB_DRIVER: postgres
+      GOTRUE_DB_DATABASE_URL: postgres://supabase_auth_admin:${POSTGRES_PASSWORD}@db:5432/postgres
+      GOTRUE_DISABLE_SIGNUP: "true"             # 계정은 관리자만 만듦
+      GOTRUE_EXTERNAL_EMAIL_ENABLED: "true"
+      GOTRUE_EXTERNAL_PHONE_ENABLED: "false"
+      GOTRUE_EXTERNAL_ANONYMOUS_USERS_ENABLED: "false"
+      GOTRUE_MAILER_AUTOCONFIRM: "false"
+      GOTRUE_JWT_ADMIN_ROLES: service_role
+      GOTRUE_JWT_AUD: authenticated
+      GOTRUE_JWT_DEFAULT_GROUP_NAME: authenticated
+      GOTRUE_JWT_EXP: 3600
+      GOTRUE_JWT_SECRET: ${JWT_SECRET:?}
+      GOTRUE_JWT_ISSUER: ${SITE_URL:?}
+
+volumes:
+  db-config:

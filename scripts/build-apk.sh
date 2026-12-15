@@ -4,16 +4,13 @@
 #   cd ~/naeyuk && git pull && ./scripts/build-apk.sh
 # 결과: ~/naeyuk-apk/naeyuk.apk  → https://gw.worknium.co.kr/estimation/app.apk (로그인해야 받음)
 #       ~/worknium-site-apk/wnest/app.apk → https://www.worknium.co.kr/wnest (홈페이지 회사 ID wnest, 받기는 누구나 · 쓰려면 로그인)
-# 앱은 시작할 때 로그인 (서버 api.worknium.co.kr 계정 확인). 서명 키·암호는 ~/worknium-secrets (처음 한 번 만듦)
+# 앱은 시작할 때 로그인 (적산 전용 로그인 서버, gw.worknium.co.kr/estimation/auth). 서명 키·암호는 ~/worknium-secrets (처음 한 번 만듦)
 # 안드로이드 SDK는 ~/android-sdk 에 처음 한 번 받음 (약 1GB)
 # ============================================================
 set -euo pipefail
 cd "$(dirname "$0")/.."; REPO="$PWD"
-SUPA_DIR="${SUPA_DIR:-$HOME/supabase/docker}"
 SEC="$HOME/worknium-secrets"; OUT="${APK_OUT:-$HOME/naeyuk-apk}"; SDK="${ANDROID_SDK_DIR:-$HOME/android-sdk}"; GCACHE="$HOME/.cache/naeyuk-gradle"
 ok() { printf '  \033[32m✓ %s\033[0m\n' "$*"; }
-ANON=$(grep -E '^ANON_KEY=' "$SUPA_DIR/.env" | tail -1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//')
-[ -n "$ANON" ] || { echo "ANON_KEY를 못 찾았어요 ($SUPA_DIR/.env)"; exit 1; }
 mkdir -p "$SEC" "$OUT" "$SDK" "$GCACHE"; chmod 700 "$SEC"
 PWF="$SEC/naeyuk-keystore-password"
 [ -s "$PWF" ] || { head -c 48 /dev/urandom | base64 | tr -dc A-Za-z0-9 | head -c 32 > "$PWF"; chmod 600 "$PWF"; }
@@ -21,7 +18,7 @@ N=$(( $(cat "$OUT/version-code" 2>/dev/null || echo 0) + 1 ))
 ME="$(id -u):$(id -g)"
 
 # 1) 웹 화면 빌드 (로그인 켬) → 안드로이드 프로젝트에 복사
-docker run --rm -v "$REPO":/app -w /app -e VITE_REQUIRE_LOGIN=1 -e VITE_API_URL=https://api.worknium.co.kr -e VITE_ANON_KEY="$ANON" node:22 \
+docker run --rm -v "$REPO":/app -w /app -e VITE_REQUIRE_LOGIN=1 -e VITE_API_URL="${API_URL:-https://gw.worknium.co.kr/estimation}" node:22 \
   sh -c "npm ci --no-audit --no-fund >/dev/null && npm run build >/dev/null && npx cap sync android >/dev/null" && ok "웹 화면 빌드 · 안드로이드에 복사"
 
 # 2) 서명 키(처음 한 번) · SDK(처음 한 번) · APK 빌드

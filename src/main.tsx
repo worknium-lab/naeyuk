@@ -13,5 +13,5 @@ function start() {
 }
 
 // 서버·안드로이드 앱 빌드(VITE_REQUIRE_LOGIN=1)는 로그인부터. 데스크톱·claude.ai 단일 파일은 그대로
-if (LOGIN_REQUIRED) ensure().then((r) => { if (r === 'ok') { start(); keepFresh(); } else goLogin(r === 'denied' ? 'denied' : undefined); });
+if (LOGIN_REQUIRED) ensure().then((r) => { if (r === 'ok') { start(); keepFresh(); } else goLogin(); });
 else start();
