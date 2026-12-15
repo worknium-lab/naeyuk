@@ -11,7 +11,7 @@ if [ ! -f "$DIR/.env" ]; then
 # 적산 전용 로그인 서버 비밀값 (자동 생성 · 저장소에 올리지 말 것)
 STACK_NAME=${STACK_NAME:-naeyuk-login}
 AUTH_PORT=${AUTH_PORT:-8102}
-SITE_URL=https://gw.worknium.co.kr/estimation
+SITE_URL=https://www.worknium.co.kr/estimation
 POSTGRES_PASSWORD=$(openssl rand -hex 24)
 JWT_SECRET=$(openssl rand -hex 32)
 ENV

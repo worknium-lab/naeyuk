@@ -10,7 +10,7 @@
 | 계정 막기 · 풀기 | `bash server/account.sh block 아이디` · `unblock 아이디` |
 | 백업 | `bash server/backup.sh` → `~/naeyuk-login/backups` |
 
-밖에서는 `https://gw.worknium.co.kr/estimation/auth/v1/(token|user)` 만 열립니다(그룹웨어 저장소 `deploy/homeserver/nginx.conf`).
+밖에서는 `https://www.worknium.co.kr/estimation/auth/v1/(token|user)` 만 열립니다(그룹웨어 저장소 `deploy/homeserver/nginx.conf`).
 
 ## 공용 DB에서 옮기는 순서
 

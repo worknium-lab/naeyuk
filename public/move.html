@@ -1,0 +1,13 @@
+<!doctype html>
+<!-- 예전 주소(gw.worknium.co.kr/estimation)에 저장된 공사를 새 주소 화면에 건네줌 — src/auth/move.ts 가 안 보이게 엶.
+     새 주소에서 물어볼 때만 답하고, 여기 저장된 것은 지우지 않음 -->
+<meta charset="utf-8" /><title>이전</title>
+<script>
+  addEventListener('message', function (e) {
+    if (e.origin !== 'https://www.worknium.co.kr' || e.data !== 'naeyuk-move?') return;
+    var items = {}, i, k;
+    for (i = 0; i < localStorage.length; i++) { k = localStorage.key(i); if (k.indexOf('naeyuk.') === 0) items[k] = localStorage.getItem(k); }
+    e.source.postMessage({ type: 'naeyuk-move', items: items }, e.origin);
+  });
+  if (parent !== window) parent.postMessage({ type: 'naeyuk-move-ready' }, 'https://www.worknium.co.kr');
+</script>
